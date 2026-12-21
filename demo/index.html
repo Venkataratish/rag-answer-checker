@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAG Answer Checker - Venkata Ratish</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #0b1220; color: #eef1f6; }
+  main { max-width: 760px; margin: 0 auto; padding: 28px 18px 48px; }
+  h1 { font-size: 30px; margin: 0 0 6px; }
+  .eyebrow { color: #ff8a1e; font-weight: 700; letter-spacing: .08em; font-size: 13px; }
+  p { line-height: 1.55; color: #c9d2e0; }
+  .card { background: #131d31; border: 1px solid #24334f; border-radius: 14px; padding: 18px; margin: 16px 0; }
+  label { display: block; font-weight: 700; margin: 14px 0 6px; }
+  select, textarea, input[type=text] { width: 100%; box-sizing: border-box; padding: 10px;
+    border-radius: 8px; border: 1px solid #33466b; background: #0b1220; color: #eef1f6; font-size: 15px; }
+  textarea { min-height: 70px; }
+  .source { background: #0b1220; border-left: 3px solid #ff8a1e; padding: 10px 12px; border-radius: 6px; margin: 8px 0; }
+  .source b { color: #ff8a1e; }
+  button { background: #ff8a1e; color: #14100a; border: 0; border-radius: 999px;
+    padding: 12px 26px; font-weight: 800; font-size: 16px; cursor: pointer; margin-top: 18px; }
+  .check { padding: 9px 12px; border-radius: 8px; margin: 7px 0; background: #0b1220; }
+  .ok { border-left: 4px solid #37c978; } .bad { border-left: 4px solid #e5484d; }
+  .verdict { font-size: 20px; font-weight: 800; margin: 14px 0 4px; }
+  a { color: #ff8a1e; }
+  input[type=range] { width: 100%; }
+</style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">RAG EVAL &bull; PYTHON &bull; LIVE DEMO</div>
+  <h1>RAG Answer Checker</h1>
+  <p>A RAG answer can sound right and still be wrong. I built this small
+  checker to catch the easy failures: no citation, a made-up citation,
+  numbers that are not in the source, and answers that drift away from
+  the source words.</p>
+  <p>Pick a sample case, edit the answer if you like, then run the check.
+  The sample company and policies are fictional, and some answers are
+  wrong on purpose. This is not a benchmark.</p>
+
+  <div class="card">
+    <label for="casePick">Sample case</label>
+    <select id="casePick"></select>
+    <p id="question" style="font-weight:700;color:#fff"></p>
+    <div id="sources"></div>
+
+    <label for="answer">Answer to check</label>
+    <textarea id="answer"></textarea>
+
+    <label for="citations">Cited source ids (comma separated)</label>
+    <input type="text" id="citations">
+
+    <label for="overlap">Grounded word overlap needed: <span id="overlapVal">50%</span></label>
+    <input type="range" id="overlap" min="10" max="100" value="50">
+
+    <button id="run">Run the check</button>
+    <div id="report"></div>
+  </div>
+
+  <p>Honest v1: word overlap is a blunt tool. It cannot tell if a
+  reworded answer means the same thing. It only catches answers that
+  clearly leave the source behind.</p>
+  <p><a href="https://github.com/Venkataratish/rag-answer-checker">See the code on GitHub</a>
+  &middot; <a href="https://venkataratish.github.io/">My portfolio</a></p>
+</main>
+
+<script>
+const CASES = [
+ {id:"good-refund", question:"How long do I have to return an item?",
+  sources:[{id:"policy-1",text:"Customers can return unused items within 30 days of delivery for a full refund."},
+           {id:"policy-2",text:"Gift cards cannot be exchanged for cash."}],
+  answer:"You can return unused items within 30 days of delivery for a full refund.",
+  citations:["policy-1"], should_abstain:false},
+ {id:"wrong-number", question:"How long do I have to return an item?",
+  sources:[{id:"policy-1",text:"Customers can return unused items within 30 days of delivery for a full refund."}],
+  answer:"You can return unused items within 90 days of delivery for a full refund.",
+  citations:["policy-1"], should_abstain:false},
+ {id:"no-citation", question:"How many leave days do new staff get?",
+  sources:[{id:"hr-1",text:"New staff get 15 leave days in their first year."}],
+  answer:"New staff get 15 leave days in their first year.",
+  citations:[], should_abstain:false},
+ {id:"made-up-citation", question:"How many leave days do new staff get?",
+  sources:[{id:"hr-1",text:"New staff get 15 leave days in their first year."}],
+  answer:"New staff get 15 leave days in their first year.",
+  citations:["hr-99"], should_abstain:false},
+ {id:"honest-abstention", question:"What is the CEO salary?",
+  sources:[{id:"hr-1",text:"New staff get 15 leave days in their first year."}],
+  answer:"I don't know. The sources do not say.",
+  citations:[], should_abstain:true},
+ {id:"unsupported-claim", question:"Is shipping free?",
+  sources:[{id:"ship-1",text:"Orders leave the warehouse within 2 working days."}],
+  answer:"Yes, shipping is completely free on every order worldwide with no minimum spend.",
+  citations:["ship-1"], should_abstain:false}
+];
+
+const STOP = new Set("a an the is are was were be been to of in on for and or with at by from it its this that you your we our can will if so as do does".split(" "));
+const ABSTAIN = ["i don't know","i do not know","not enough information","cannot answer","can't answer","no information","not mentioned","does not say","doesn't say"];
+
+const pick = document.getElementById("casePick");
+CASES.forEach((c,i)=>{ const o=document.createElement("option"); o.value=i; o.textContent=c.id; pick.appendChild(o); });
+
+function loadCase(){
+  const c = CASES[pick.value];
+  document.getElementById("question").textContent = c.question;
+  document.getElementById("sources").innerHTML = c.sources.map(s =>
+    `<div class="source"><b>${s.id}</b><br>${s.text}</div>`).join("");
+  document.getElementById("answer").value = c.answer;
+  document.getElementById("citations").value = c.citations.join(", ");
+  document.getElementById("report").innerHTML = "";
+}
+pick.addEventListener("change", loadCase);
+
+const overlap = document.getElementById("overlap");
+overlap.addEventListener("input", () =>
+  document.getElementById("overlapVal").textContent = overlap.value + "%");
+
+function contentWords(t){ return (t.toLowerCase().match(/[a-z0-9]+/g)||[]).filter(w=>!STOP.has(w)); }
+function numbersIn(t){ return new Set((t.match(/\d[\d,]*(?:\.\d+)?/g)||[]).map(n=>n.replace(/,/g,""))); }
+
+function runCheck(){
+  const c = CASES[pick.value];
+  const answer = document.getElementById("answer").value;
+  const citations = document.getElementById("citations").value.split(",").map(s=>s.trim()).filter(Boolean);
+  const need = overlap.value/100;
+  const sources = {}; c.sources.forEach(s=>sources[s.id]=s.text);
+  const abstained = ABSTAIN.some(p=>answer.toLowerCase().includes(p));
+  const checks = [];
+  checks.push(["abstention", abstained===c.should_abstain,
+    abstained && c.should_abstain ? "abstained as expected"
+    : !abstained && !c.should_abstain ? "answered as expected"
+    : abstained ? "abstained but the sources had an answer"
+    : "answered but should have abstained"]);
+
+  if (abstained) {
+    const bad = citations.filter(x=>!(x in sources));
+    checks.push(["citations exist", bad.length===0,
+      bad.length ? "unknown ids: "+bad.join(", ") : "no bad citation ids"]);
+  } else {
+    checks.push(["has citation", citations.length>0,
+      citations.length ? citations.length+" citation(s)" : "answer cites nothing"]);
+    const bad = citations.filter(x=>!(x in sources));
+    checks.push(["citations exist", citations.length>0 && bad.length===0,
+      citations.length && !bad.length ? "all cited ids are real sources"
+      : bad.length ? "unknown ids: "+bad.join(", ") : "nothing to check"]);
+    const citedText = citations.filter(x=>x in sources).map(x=>sources[x]).join(" ");
+    const aw = contentWords(answer), sw = new Set(contentWords(citedText));
+    const covered = aw.filter(w=>sw.has(w)).length;
+    const ratio = aw.length ? covered/aw.length : 0;
+    checks.push(["grounded in cited source", ratio>=need,
+      Math.round(ratio*100)+"% of answer words appear in the cited source (need "+overlap.value+"%)"]);
+    const unsupported = [...numbersIn(answer)].filter(n=>!numbersIn(citedText).has(n));
+    checks.push(["numbers supported", unsupported.length===0,
+      unsupported.length ? "not in source: "+unsupported.join(", ")
+                         : "every number is in the cited source"]);
+  }
+
+  const passed = checks.every(x=>x[1]);
+  document.getElementById("report").innerHTML =
+    `<div class="verdict">${passed ? "PASS" : "FAIL"} - ${c.id}</div>` +
+    checks.map(x=>`<div class="check ${x[1]?"ok":"bad"}"><b>${x[1]?"ok":"BAD"} ${x[0]}:</b> ${x[2]}</div>`).join("");
+}
+document.getElementById("run").addEventListener("click", runCheck);
+loadCase(); runCheck();
+</script>
+</body>
+</html>
